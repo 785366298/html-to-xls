@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """生成 app.ico：蓝底圆角方块 + 白色表格网格。"""
+import os
 from PIL import Image, ImageDraw
 
 S = 256
@@ -21,5 +22,5 @@ for i in range(1, 4):
     y = y0 + 36 + (y1 - y0 - 36) * i // 4
     d.line([x0, y, x1, y], fill=(160, 190, 230, 255), width=5)
 
-img.save("app.ico", format="ICO", sizes=[(16, 16), (32, 32), (48, 48), (256, 256)])
+img.save(os.path.join(os.path.dirname(os.path.abspath(__file__)), "app.ico"), format="ICO", sizes=[(16, 16), (32, 32), (48, 48), (256, 256)])
 print("app.ico written")
