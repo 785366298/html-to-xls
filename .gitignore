@@ -1,0 +1,4 @@
+*.exe
+*.xls
+src/*.syso
+src/app.ico
