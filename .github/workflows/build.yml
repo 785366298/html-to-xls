@@ -21,10 +21,10 @@ jobs:
           cache-dependency-path: src/go.sum
 
       - name: 测试
-        # 18 个 TestAudit + 3 个 TestValidate 探针为已知遗留失败（清单延期项），CI 跳过；
+        # 12 个探针为已知遗留失败（清单延期项），CI 跳过；
         # 其余测试（含 v1.3 必须修探针）必须全过，防退化。
         run: |
-          cd src && go vet ./... && go test -count=1 -skip '^(TestAuditNestedOrder|TestAuditSectionOrder|TestAuditEmptyRow|TestAuditMultipleLinks|TestAuditSpanIntersection|TestAuditRowSpanBounds|TestAuditSheetNames|TestAuditUnicodeSheetLength|TestAuditSSTUnicodeLimit|TestAuditSplitMerge|TestAuditImageTruncated|TestAuditImageScaleAndStack|TestAuditShapeIDs|TestAuditDrawingCounts|TestAuditTabIDSize|TestAuditDuplicateCLI|TestAuditRowSummary|TestAuditSelectionConsistency|TestValidateFullyMaskedMerge|TestValidateFallbackOrder|TestValidateGUI)$' ./...
+          cd src && go vet ./... && go test -count=1 -skip '^(TestAuditNestedOrder|TestAuditSectionOrder|TestAuditMultipleLinks|TestAuditSpanIntersection|TestAuditSplitMerge|TestAuditImageTruncated|TestAuditImageScaleAndStack|TestAuditShapeIDs|TestAuditDrawingCounts|TestAuditTabIDSize|TestAuditDuplicateCLI|TestValidateFullyMaskedMerge)$' ./...
 
       - name: 生成图标与界面资源
         run: |

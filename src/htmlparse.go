@@ -38,7 +38,40 @@ import (
 //   - 声明出现得太晚（>4096 字节）也按声明读，但同样提醒核对。
 // 解析层警告（warnings）不含编码推断提醒，避免把推断当成已损坏。
 
-var charsetRe = regexp.MustCompile(`(?i)charset\s*=\s*["']?\s*([a-zA-Z0-9_\-]+)`)
+// 只接受完整的 charset 参数，跳过其他参数值中引号内的分号。
+func contentCharset(s string) string {
+	var quote byte
+	start := 0
+	for i := 0; i <= len(s); i++ {
+		if i < len(s) {
+			c := s[i]
+			if quote != 0 {
+				if c == '\\' {
+					i++
+				} else if c == quote {
+					quote = 0
+				}
+				continue
+			}
+			if c == '"' || c == '\'' {
+				quote = c
+			}
+			if c != ';' {
+				continue
+			}
+		}
+		key, value, ok := strings.Cut(s[start:i], "=")
+		if ok && strings.EqualFold(strings.TrimSpace(key), "charset") {
+			value = strings.TrimSpace(value)
+			if len(value) >= 2 && (value[0] == '"' || value[0] == '\'') && value[len(value)-1] == value[0] {
+				value = strings.TrimSpace(value[1 : len(value)-1])
+			}
+			return strings.ToLower(value)
+		}
+		start = i + 1
+	}
+	return ""
+}
 
 // decodeHTML 返回解码文本、编码不确定提醒（空表示确定）和错误。
 func decodeHTML(data []byte) (string, string, error) {
@@ -187,8 +220,8 @@ func findMetaCharset(data []byte) (string, int, bool) {
 			// 只有 http-equiv=Content-Type 时才从 content 取编码，
 			// description 等普通 meta 里出现 charset 字样不算声明。
 			if strings.EqualFold(strings.TrimSpace(attrs["http-equiv"]), "content-type") {
-				if m := charsetRe.FindStringSubmatch(attrs["content"]); m != nil {
-					return strings.ToLower(m[1]), i, true
+				if cs := contentCharset(attrs["content"]); cs != "" {
+					return cs, i, true
 				}
 			}
 		}
@@ -250,11 +283,11 @@ func isTagStart(c byte) bool {
 
 // tagNameOf 从标签内容（不含 < >）取小写标签名和是否结束标签
 func tagNameOf(content string) (string, bool) {
-	s := strings.TrimLeft(content, " \t\r\n")
+	s := strings.TrimLeft(content, " \t\r\n\f")
 	closing := false
 	if strings.HasPrefix(s, "/") {
 		closing = true
-		s = strings.TrimLeft(s[1:], " \t\r\n")
+		s = strings.TrimLeft(s[1:], " \t\r\n\f")
 	}
 	i := 0
 	for i < len(s) && (s[i] >= 'a' && s[i] <= 'z' || s[i] >= 'A' && s[i] <= 'Z' || s[i] >= '0' && s[i] <= '9' || s[i] == '-') {
@@ -265,14 +298,18 @@ func tagNameOf(content string) (string, bool) {
 
 // tagAttrText 返回标签内容里标签名之后的属性部分
 func tagAttrText(content string) string {
-	s := strings.TrimLeft(content, " \t\r\n")
+	s := strings.TrimLeft(content, " \t\r\n\f")
 	s = strings.TrimPrefix(s, "/")
-	s = strings.TrimLeft(s, " \t\r\n")
+	s = strings.TrimLeft(s, " \t\r\n\f")
 	i := 0
 	for i < len(s) && (s[i] >= 'a' && s[i] <= 'z' || s[i] >= 'A' && s[i] <= 'Z' || s[i] >= '0' && s[i] <= '9' || s[i] == '-') {
 		i++
 	}
 	return s[i:]
+}
+
+func htmlSpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f'
 }
 
 // parseAttrs 解析属性，含布尔属性（如 hidden，值为 ""）。重复属性取第一个。
@@ -281,14 +318,14 @@ func parseAttrs(s string) map[string]string {
 	i := 0
 	n := len(s)
 	for i < n {
-		for i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n' || s[i] == '/') {
+		for i < n && (htmlSpace(s[i]) || s[i] == '/') {
 			i++
 		}
 		if i >= n {
 			break
 		}
 		start := i
-		for i < n && s[i] != ' ' && s[i] != '\t' && s[i] != '\r' && s[i] != '\n' && s[i] != '=' && s[i] != '/' && s[i] != '>' {
+		for i < n && !htmlSpace(s[i]) && s[i] != '=' && s[i] != '/' && s[i] != '>' {
 			i++
 		}
 		if i == start {
@@ -296,13 +333,13 @@ func parseAttrs(s string) map[string]string {
 			continue
 		}
 		name := strings.ToLower(s[start:i])
-		for i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n') {
+		for i < n && htmlSpace(s[i]) {
 			i++
 		}
 		value := ""
 		if i < n && s[i] == '=' {
 			i++
-			for i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\r' || s[i] == '\n') {
+			for i < n && htmlSpace(s[i]) {
 				i++
 			}
 			if i < n && (s[i] == '"' || s[i] == '\'') {
@@ -318,7 +355,7 @@ func parseAttrs(s string) map[string]string {
 				}
 			} else {
 				start = i
-				for i < n && s[i] != ' ' && s[i] != '\t' && s[i] != '\r' && s[i] != '\n' && s[i] != '>' {
+				for i < n && !htmlSpace(s[i]) && s[i] != '>' {
 					i++
 				}
 				value = s[start:i]
@@ -354,7 +391,7 @@ func isHiddenAttrs(attrs map[string]string) bool {
 			*dst = declVal{value: value, important: important, set: true}
 		}
 	}
-	for _, decl := range splitStyleDecls(stripCSSComments(style)) {
+	for _, decl := range splitStyleDecls(style) {
 		prop, value, important, ok := parseStyleDecl(decl)
 		if !ok {
 			continue
@@ -372,110 +409,147 @@ func isHiddenAttrs(attrs map[string]string) bool {
 	return visibility.set && (visibility.value == "hidden" || visibility.value == "collapse")
 }
 
-// stripCSSComments 去掉 /* */ 注释（换成一个空格，避免把分开的标识符拼起来），
-// 引号里的内容不动。未闭合的注释吞掉其后全部（CSS 规则）。
-func stripCSSComments(s string) string {
-	var b strings.Builder
-	var quote byte
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if quote != 0 {
-			b.WriteByte(c)
-			if c == '\\' && i+1 < len(s) {
-				i++
-				b.WriteByte(s[i])
-			} else if c == quote {
-				quote = 0
-			}
-			continue
-		}
-		if c == '"' || c == '\'' {
-			quote = c
-			b.WriteByte(c)
-			continue
-		}
-		if c == '/' && i+1 < len(s) && s[i+1] == '*' {
-			end := strings.Index(s[i+2:], "*/")
-			b.WriteByte(' ')
-			if end < 0 {
-				break
-			}
-			i += 2 + end + 1 // 循环再 i++ 跳过 '/'
-			continue
-		}
-		b.WriteByte(c)
-	}
-	return b.String()
-}
-
-// splitStyleDecls 按引号外的 ';' 切分声明
+// 按 CSS 顶层分号切分。只需要关键词声明，字符串、括号块与转义的
+// 标点以无效关键词字符占位，防止它们被解释为新的声明或优先级标记。
 func splitStyleDecls(s string) []string {
 	var out []string
+	var b strings.Builder
 	var quote byte
-	start := 0
+	var ends []byte
 	for i := 0; i < len(s); i++ {
 		c := s[i]
 		if quote != 0 {
 			if c == '\\' {
 				i++
-			} else if c == quote {
+				if i+1 < len(s) && s[i] == '\r' && s[i+1] == '\n' {
+					i++
+				}
+			} else if c == quote || c == '\n' || c == '\r' || c == '\f' {
 				quote = 0
 			}
 			continue
 		}
-		if c == '"' || c == '\'' {
+		switch {
+		case c == '/' && i+1 < len(s) && s[i+1] == '*':
+			end := strings.Index(s[i+2:], "*/")
+			b.WriteByte(' ') // 不把 no/**/ne 拼成 none
+			if end < 0 {
+				return append(out, b.String())
+			}
+			i += end + 3
+		case c == '"' || c == '\'':
 			quote = c
-		} else if c == ';' {
-			out = append(out, s[start:i])
-			start = i + 1
+			b.WriteByte('?')
+		case c == '\\':
+			// 关键词中的 CSS 转义可有 1–6 个十六进制数字和一个结束空白。
+			i++
+			if i == len(s) {
+				b.WriteByte('?')
+				break
+			}
+			start := i
+			for i < len(s) && i-start < 6 && strings.IndexByte("0123456789abcdefABCDEF", s[i]) >= 0 {
+				i++
+			}
+			r := int(s[start])
+			if i > start {
+				n, _ := strconv.ParseUint(s[start:i], 16, 32)
+				r = int(n)
+				if i < len(s) && htmlSpace(s[i]) {
+					if s[i] == '\r' && i+1 < len(s) && s[i+1] == '\n' {
+						i++
+					}
+				} else {
+					i--
+				}
+			}
+			if r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r == '-' {
+				b.WriteByte(lowerByte(byte(r)))
+			} else {
+				b.WriteByte('?')
+			}
+		case c == '(' || c == '[' || c == '{':
+			ends = append(ends, ")]}"[strings.IndexByte("([{", c)])
+			b.WriteByte('?')
+		case len(ends) > 0:
+			if c == ends[len(ends)-1] {
+				ends = ends[:len(ends)-1]
+			}
+		case c == ';':
+			out = append(out, b.String())
+			b.Reset()
+		case htmlSpace(c):
+			b.WriteByte(' ')
+		default:
+			b.WriteByte(lowerByte(c))
 		}
 	}
-	return append(out, s[start:])
+	return append(out, b.String())
 }
 
-// parseStyleDecl 解析一条声明，返回小写属性名、单个标识符值和是否 important。
-// 值带引号或多余词元的声明视为无效（ok=false），不参与判定。
 func parseStyleDecl(decl string) (prop, value string, important, ok bool) {
-	// 找引号外的第一个 ':'
-	var quote byte
-	colon := -1
-	for i := 0; i < len(decl); i++ {
-		c := decl[i]
-		if quote != 0 {
-			if c == '\\' {
-				i++
-			} else if c == quote {
-				quote = 0
-			}
+	prop, value, ok = strings.Cut(decl, ":")
+	prop = strings.Trim(prop, " ")
+	if !ok || prop != "display" && prop != "visibility" {
+		return "", "", false, false
+	}
+	if v, flag, found := strings.Cut(value, "!"); found && strings.Trim(flag, " ") == "important" {
+		important = true
+		value = v
+	}
+	value = strings.Trim(value, " ")
+	// 只有合法声明才参与层叠，不能让拼错的值覆盖先前的 none。
+	switch value {
+	case "inherit", "initial", "revert", "revert-layer", "unset":
+		ok = true
+	default:
+		if prop == "visibility" {
+			ok = value == "hidden" || value == "collapse" || value == "visible"
+		} else {
+			ok = validDisplay(value)
+		}
+	}
+	return
+}
+
+// display 既有单个关键字，也可组合外部布局、内部布局和 list-item。
+func validDisplay(value string) bool {
+	switch value {
+	case "none", "contents", "inline-block", "inline-table", "inline-flex", "inline-grid",
+		"table-row-group", "table-header-group", "table-footer-group", "table-row", "table-cell",
+		"table-column-group", "table-column", "table-caption", "ruby-base", "ruby-text",
+		"ruby-base-container", "ruby-text-container", "-webkit-box", "-webkit-inline-box":
+		return true
+	}
+	var outer, inner string
+	list := false
+	for _, word := range strings.Split(value, " ") {
+		switch word {
+		case "":
 			continue
-		}
-		if c == '"' || c == '\'' {
-			quote = c
-		} else if c == ':' {
-			colon = i
-			break
-		}
-	}
-	if colon < 0 {
-		return "", "", false, false
-	}
-	prop = strings.ToLower(strings.TrimSpace(decl[:colon]))
-	if prop == "" || strings.ContainsAny(prop, " \t\r\n\"'") {
-		return "", "", false, false
-	}
-	raw := strings.TrimSpace(decl[colon+1:])
-	// important 标志：! 与 important 之间可有空白（注释已换成空格）
-	if bang := strings.LastIndex(raw, "!"); bang >= 0 {
-		if strings.EqualFold(strings.TrimSpace(raw[bang+1:]), "important") {
-			important = true
-			raw = strings.TrimSpace(raw[:bang])
+		case "inline", "block", "run-in":
+			if outer != "" {
+				return false
+			}
+			outer = word
+		case "flow", "flow-root", "flex", "grid", "table", "ruby", "math":
+			if inner != "" {
+				return false
+			}
+			inner = word
+		case "list-item":
+			if list {
+				return false
+			}
+			list = true
+		default:
+			return false
 		}
 	}
-	value = strings.ToLower(raw)
-	if value == "" || strings.ContainsAny(value, " \t\r\n\"'!") {
-		return "", "", false, false
+	if list {
+		return inner == "" || inner == "flow" || inner == "flow-root"
 	}
-	return prop, value, important, true
+	return outer != "" || inner != ""
 }
 
 var voidTags = map[string]bool{
@@ -504,7 +578,7 @@ func skipRawText(src string, start int, name string) int {
 			return len(src)
 		}
 		c := src[after]
-		if c == '>' || c == '/' || c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+		if c == '>' || c == '/' || htmlSpace(c) {
 			end := findTagEnd(src, i)
 			if end < 0 {
 				return len(src)
@@ -525,10 +599,11 @@ func lowerByte(c byte) byte {
 // ---------- 表格解析 ----------
 
 type imgSpec struct {
-	src   string
-	alt   string
-	dispW int
-	dispH int
+	textPos int // 图片之前的原始文字字节数，缺图时在原位补 alt
+	src     string
+	alt     string
+	dispW   int
+	dispH   int
 }
 
 type rawCell struct {
@@ -557,12 +632,13 @@ type tableCtx struct {
 	nested    bool
 	hidden    bool // 整表隐藏
 
-	colHidden    []bool
-	sectionStack []bool // thead/tbody/tfoot 是否隐藏
-	inColGroup   bool
-	colGroupHid  bool
-	colGroupSpan int
-	colGroupCols int
+	colHidden     []bool
+	sectionStart  int // 当前行组首行
+	sectionHidden bool
+	inColGroup    bool
+	colGroupHid   bool
+	colGroupSpan  int
+	colGroupCols  int
 
 	parentCell  *rawCell
 	parentTable *tableCtx
@@ -574,19 +650,23 @@ type tableCtx struct {
 // headingCand 表名候选标题，保留来源。标题在表内时要等所属表、行、列、
 // 格的遮罩确定后才允许命名，隐藏范围里的标题不得成为后续表名。
 type headingCand struct {
-	text   string
-	table  *tableCtx // 所在表，表外标题为 nil
-	cell   *rawCell  // 所在单元格，不在格内为 nil
-	masked bool      // 解析时已确定被屏蔽（整表/整格隐藏）
+	text  string
+	table *tableCtx    // 所在表，表外标题为 nil
+	cell  *rawCell     // 所在单元格，不在格内为 nil
+	prev  *headingCand // 当前位置被屏蔽时回退到最近的可见标题
 }
 
-func (tc *tableCtx) sectionHidden() bool {
-	for _, h := range tc.sectionStack {
-		if h {
-			return true
+// 行组结束时才知道 rowspan=0 的终点。跨行占位不能延伸到下一组。
+func (tc *tableCtx) finishSection() {
+	for r := tc.sectionStart; r < len(tc.rows); r++ {
+		remaining := len(tc.rows) - r
+		for _, cell := range tc.rows[r] {
+			if cell.rowSpan == 0 || cell.rowSpan > remaining {
+				cell.rowSpan = remaining
+			}
 		}
 	}
-	return false
+	tc.sectionStart = len(tc.rows)
 }
 
 type hiddenElem struct {
@@ -633,7 +713,10 @@ func (p *parser) cur() *tableCtx {
 	return p.stack[len(p.stack)-1]
 }
 
-func (p *parser) inHidden() bool { return len(p.hiddenStack) > 0 }
+func (p *parser) inHidden() bool {
+	tc := p.cur()
+	return len(p.hiddenStack) > 0 || tc != nil && tc.inCapt && tc.captHid
+}
 
 // parseHTMLTables 解析 HTML，返回表格列表和警告（不含编码推断提醒）。
 func parseHTMLTables(data []byte, baseDir string) ([]*Table, []string, error) {
@@ -742,6 +825,9 @@ func (p *parser) text(s string) {
 		}
 		return
 	}
+	if p.inHead > 0 && (p.headHid || p.inHidden()) && strings.TrimSpace(s) != "" {
+		p.hiddenSkipped = true
+	}
 	if p.inHead > 0 && !p.headHid && !p.inHidden() {
 		p.headBuf.WriteString(s)
 		// 标题在表格内时也进单元格（下面继续走）
@@ -772,7 +858,7 @@ func (p *parser) text(s string) {
 }
 
 func (p *parser) tag(content string) {
-	trimmed := strings.TrimSpace(content)
+	trimmed := strings.Trim(content, " \t\r\n\f")
 	if trimmed == "" || strings.HasPrefix(trimmed, "!") || strings.HasPrefix(trimmed, "?") {
 		return
 	}
@@ -787,6 +873,16 @@ func (p *parser) tag(content string) {
 	}
 	hidden := !closing && isHiddenAttrs(attrs)
 
+	// caption 的结束标签可省略。进入同级表格结构后不能再沿用题注的遮罩。
+	if tc := p.cur(); tc != nil && tc.inCapt {
+		switch name {
+		case "caption", "colgroup", "col", "thead", "tbody", "tfoot", "tr", "td", "th":
+			tc.inCapt = false
+			if !tc.captHid {
+				tc.caption = cleanText(tc.captText.String())
+			}
+		}
+	}
 	switch name {
 	case "title":
 		if closing {
@@ -796,7 +892,8 @@ func (p *parser) tag(content string) {
 			}
 		} else {
 			p.inTitle = true
-			p.titleHid = hidden || p.inHidden()
+			// 表内的 title（如 SVG 提示）不属于网页标题。
+			p.titleHid = hidden || p.inHidden() || p.cur() != nil
 			p.titleBuf.Reset()
 		}
 		return
@@ -813,10 +910,7 @@ func (p *parser) tag(content string) {
 			if p.inHead > 0 {
 				if !p.headHid {
 					if t := cleanText(p.headBuf.String()); t != "" {
-						cand := &headingCand{text: t, table: p.headTbl, cell: p.headCell}
-						if p.headTbl != nil && (p.headTbl.hidden || (p.headCell != nil && p.headCell.hidden)) {
-							cand.masked = true
-						}
+						cand := &headingCand{text: t, table: p.headTbl, cell: p.headCell, prev: p.heading}
 						p.heading = cand
 					}
 				}
@@ -833,8 +927,8 @@ func (p *parser) tag(content string) {
 			if p.headTbl != nil {
 				p.headCell = p.headTbl.curCell
 			}
-			// 标题自身隐藏且在格内：登记隐藏祖先，文字和图片都不进工作簿
-			if hidden && p.headCell != nil {
+			// 标题也可能在 caption 内或表外，整个子树都要屏蔽。
+			if hidden {
 				p.hiddenStack = append(p.hiddenStack, hiddenElem{name: name, sameTag: 1, cell: p.headCell, table: p.headTbl})
 			} else if len(p.hiddenStack) > 0 && p.hiddenStack[len(p.hiddenStack)-1].name == name {
 				p.hiddenStack[len(p.hiddenStack)-1].sameTag++
@@ -867,17 +961,10 @@ func (p *parser) tag(content string) {
 		}
 		return
 	case "caption":
-		if tc := p.cur(); tc != nil {
-			if closing {
-				tc.inCapt = false
-				if !tc.captHid {
-					tc.caption = cleanText(tc.captText.String())
-				}
-			} else {
-				tc.inCapt = true
-				tc.captHid = hidden || p.inHidden()
-				tc.captText.Reset()
-			}
+		if tc := p.cur(); tc != nil && !closing {
+			tc.captHid = hidden || p.inHidden()
+			tc.inCapt = true
+			tc.captText.Reset()
 		}
 		return
 	case "colgroup":
@@ -888,7 +975,7 @@ func (p *parser) tag(content string) {
 				p.closeColGroup(tc)
 				tc.inColGroup = true
 				tc.colGroupHid = hidden || p.inHidden()
-				tc.colGroupSpan = clampSpan(attrs["span"])
+				tc.colGroupSpan = parseSpan(attrs["span"], false)
 				tc.colGroupCols = 0
 				if selfClose {
 					p.closeColGroup(tc)
@@ -902,7 +989,7 @@ func (p *parser) tag(content string) {
 			return
 		}
 		if tc := p.cur(); tc != nil {
-			span := clampSpan(attrs["span"])
+			span := parseSpan(attrs["span"], false)
 			hid := hidden || p.inHidden() || (tc.inColGroup && tc.colGroupHid)
 			for k := 0; k < span && len(tc.colHidden) < 4096; k++ {
 				tc.colHidden = append(tc.colHidden, hid)
@@ -914,17 +1001,10 @@ func (p *parser) tag(content string) {
 		return
 	case "thead", "tbody", "tfoot":
 		if tc := p.cur(); tc != nil {
-			if closing {
-				p.closeRow(tc)
-				if len(tc.sectionStack) > 0 {
-					tc.sectionStack = tc.sectionStack[:len(tc.sectionStack)-1]
-				}
-			} else {
-				// 行组结束标签可省略：开始下一同级行组即结束上一组，
-				// 上一组的隐藏状态不带到下一组
-				p.closeRow(tc)
-				tc.sectionStack = []bool{hidden || p.inHidden()}
-			}
+			// 行组尾可省略。先用旧组收尾，再计算新组的可见性。
+			p.closeRow(tc)
+			tc.finishSection()
+			tc.sectionHidden = !closing && (hidden || p.inHidden())
 		}
 		return
 	case "tr":
@@ -934,7 +1014,7 @@ func (p *parser) tag(content string) {
 			} else {
 				p.closeRow(tc) // 上一行没闭合先收尾
 				tc.curRow = []*rawCell{}
-				tc.curRowHid = hidden || p.inHidden() || tc.sectionHidden()
+				tc.curRowHid = hidden || p.inHidden() || tc.sectionHidden
 			}
 		}
 		return
@@ -946,12 +1026,12 @@ func (p *parser) tag(content string) {
 				p.closeCell(tc)
 				if tc.curRow == nil {
 					tc.curRow = []*rawCell{}
-					tc.curRowHid = tc.sectionHidden() || p.inHidden()
+					tc.curRowHid = tc.sectionHidden || p.inHidden()
 				}
 				c := &rawCell{
 					header:  name == "th",
-					colSpan: clampSpan(attrs["colspan"]),
-					rowSpan: clampSpan(attrs["rowspan"]),
+					colSpan: parseSpan(attrs["colspan"], false),
+					rowSpan: parseSpan(attrs["rowspan"], true),
 					align:   cellAlign(attrs),
 					hidden:  hidden || p.inHidden(),
 				}
@@ -1035,13 +1115,25 @@ func (p *parser) closeColGroup(tc *tableCtx) {
 	tc.colGroupCols = 0
 }
 
-func clampSpan(s string) int {
-	n, err := strconv.Atoi(strings.TrimSpace(s))
-	if err != nil || n < 1 {
+// HTML 非负整数取开头连续数字，例如未加引号的 <col span=2/>。
+func parseSpan(s string, row bool) int {
+	s = strings.TrimPrefix(strings.TrimLeft(s, " \t\r\n\f"), "+")
+	if s == "" || s[0] < '0' || s[0] > '9' {
 		return 1
 	}
-	if n > 256 {
-		return 256
+	limit := 1000
+	if row {
+		limit = 65534
+	}
+	n := 0
+	for i := 0; i < len(s) && s[i] >= '0' && s[i] <= '9'; i++ {
+		n = n*10 + int(s[i]-'0')
+		if n >= limit {
+			return limit
+		}
+	}
+	if !row && n == 0 {
+		return 1
 	}
 	return n
 }
@@ -1081,10 +1173,9 @@ func (p *parser) closeCell(tc *tableCtx) {
 func (p *parser) closeRow(tc *tableCtx) {
 	p.closeCell(tc)
 	if tc.curRow != nil {
-		if len(tc.curRow) > 0 {
-			tc.rows = append(tc.rows, tc.curRow)
-			tc.rowHidden = append(tc.rowHidden, tc.curRowHid)
-		}
+		// 空 tr 也消耗跨行占位，否则后续单元格会被套用错误的列遮罩。
+		tc.rows = append(tc.rows, tc.curRow)
+		tc.rowHidden = append(tc.rowHidden, tc.curRowHid)
 		tc.curRow = nil
 		tc.curRowHid = false
 	}
@@ -1096,6 +1187,7 @@ func (p *parser) closeTable() {
 		return
 	}
 	p.closeRow(tc)
+	tc.finishSection()
 	p.closeColGroup(tc)
 	p.stack = p.stack[:len(p.stack)-1]
 	p.tables = append(p.tables, tc)
@@ -1131,10 +1223,11 @@ func (p *parser) handleImg(attrs map[string]string, hidden bool) {
 		return
 	}
 	tc.curCell.imgs = append(tc.curCell.imgs, imgSpec{
-		src:   src,
-		alt:   cleanText(attrs["alt"]),
-		dispW: parsePx(attrs["width"]),
-		dispH: parsePx(attrs["height"]),
+		textPos: tc.curCell.text.Len(),
+		src:     src,
+		alt:     cleanText(attrs["alt"]),
+		dispW:   parsePx(attrs["width"]),
+		dispH:   parsePx(attrs["height"]),
 	})
 }
 
@@ -1309,18 +1402,24 @@ func (p *parser) buildTables() ([]*Table, error) {
 func (p *parser) placeCells(tc *tableCtx) error {
 	tc.placed = map[*rawCell][2]int{}
 	tc.masked = map[*rawCell]bool{}
-	occupied := map[[2]int]bool{}
+	// 每列只需记住占位结束行，不为很长的 rowspan 建二维网格。
+	occupiedUntil := map[int]int{}
+	hiddenRows := make([]int, len(tc.rows)+1)
+	for r, hidden := range tc.rowHidden {
+		hiddenRows[r+1] = hiddenRows[r]
+		if hidden {
+			hiddenRows[r+1]++
+		}
+	}
 	for r, row := range tc.rows {
 		col := 0
 		for _, rc := range row {
-			for occupied[[2]int{r, col}] {
+			for occupiedUntil[col] > r {
 				col++
 			}
 			tc.placed[rc] = [2]int{r, col}
-			for dr := 0; dr < rc.rowSpan; dr++ {
-				for dc := 0; dc < rc.colSpan; dc++ {
-					occupied[[2]int{r + dr, col + dc}] = true
-				}
+			for dc := 0; dc < rc.colSpan; dc++ {
+				occupiedUntil[col+dc] = max(occupiedUntil[col+dc], r+rc.rowSpan)
 			}
 			// 隐藏判定
 			rowHid := r < len(tc.rowHidden) && tc.rowHidden[r]
@@ -1332,14 +1431,8 @@ func (p *parser) placeCells(tc *tableCtx) error {
 					colsVis++
 				}
 			}
-			rowsHid, rowsVis := 0, 0
-			for dr := 0; dr < rc.rowSpan; dr++ {
-				if r+dr < len(tc.rowHidden) && tc.rowHidden[r+dr] {
-					rowsHid++
-				} else {
-					rowsVis++
-				}
-			}
+			rowsHid := hiddenRows[r+rc.rowSpan] - hiddenRows[r]
+			rowsVis := rc.rowSpan - rowsHid
 			wholeHidden := rc.hidden || tc.hidden
 			if !wholeHidden && !rowHid && colsHid > 0 && colsVis > 0 {
 				return fmt.Errorf("有合并单元格跨着隐藏列，无法安全转换这份文件，请先在来源里取消隐藏或拆开合并后重试")
@@ -1361,18 +1454,12 @@ func (p *parser) placeCells(tc *tableCtx) error {
 // resolveHeading 标题候选能否用作表名：来源表被整张跳过、或标题所在
 // 单元格被行/列/格遮罩屏蔽时，标题不命名（防隐藏内容经表名泄漏）。
 func resolveHeading(c *headingCand, dropped map[*tableCtx]bool) string {
-	if c == nil || c.masked {
-		return ""
-	}
-	if c.table != nil {
-		if dropped[c.table] {
-			return ""
-		}
-		if c.cell != nil && c.table.masked[c.cell] {
-			return ""
+	for ; c != nil; c = c.prev {
+		if c.table == nil || (!dropped[c.table] && !c.table.masked[c.cell]) {
+			return c.text
 		}
 	}
-	return c.text
+	return ""
 }
 
 func (p *parser) finalizeTable(tc *tableCtx, index int, dropped map[*tableCtx]bool) *Table {
@@ -1391,14 +1478,18 @@ func (p *parser) finalizeTable(tc *tableCtx, index int, dropped map[*tableCtx]bo
 			}
 			if !tc.masked[rc] {
 				// 确认保留后才读图；读不到的保留替代文字并提醒
+				var fallback strings.Builder
+				start := 0
 				for _, spec := range rc.imgs {
 					img, err := p.loadImage(spec.src, spec.alt)
 					if err != nil {
 						p.warn("有图片没能嵌入（%s），已保留替代文字", err.Error())
+						fallback.WriteString(rc.text.String()[start:spec.textPos])
+						start = spec.textPos
 						if spec.alt != "" {
-							rc.text.WriteString("[" + spec.alt + "]")
+							fallback.WriteString("[" + spec.alt + "]")
 						} else {
-							rc.text.WriteString("[图片]")
+							fallback.WriteString("[图片]")
 						}
 						continue
 					}
@@ -1410,7 +1501,12 @@ func (p *parser) finalizeTable(tc *tableCtx, index int, dropped map[*tableCtx]bo
 					}
 					cell.Images = append(cell.Images, img)
 				}
-				cell.Text = finalizeCellText(rc)
+				text := rc.text.String()
+				if fallback.Len() > 0 {
+					fallback.WriteString(text[start:])
+					text = fallback.String()
+				}
+				cell.Text = finalizeCellText(text, rc.link)
 			}
 			// 被屏蔽的单元格保留空位，防后面的列错位
 			t.Cells = append(t.Cells, PlacedCell{Row: r, Col: col, Cell: cell})
@@ -1472,9 +1568,8 @@ func (p *parser) finalizeTable(tc *tableCtx, index int, dropped map[*tableCtx]bo
 	return t
 }
 
-func finalizeCellText(rc *rawCell) string {
-	text := cleanText(rc.text.String())
-	link := rc.link
+func finalizeCellText(text, link string) string {
+	text = cleanText(text)
 	if link != "" && (strings.HasPrefix(link, "http://") || strings.HasPrefix(link, "https://") || strings.HasPrefix(link, "mailto:")) {
 		if text == "" {
 			text = link

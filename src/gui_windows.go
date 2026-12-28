@@ -12,7 +12,7 @@ import (
 	"unsafe"
 )
 
-// Windows 主窗口 v1.3.1：拖放区 + 状态列表 + 保存到一行 + 蓝色主按钮。
+// Windows 主窗口 v1.3.2：拖放区 + 状态列表 + 保存到一行 + 蓝色主按钮。
 // 逐行保留源/状态/实际输出/原因；成功不弹窗，结果留在窗口里。
 
 var (
@@ -314,19 +314,21 @@ type guiApp struct {
 	btnOpen    uintptr
 	btnConvert uintptr
 
-	rows         []fileRow
-	converting   bool
-	hasResults   bool
-	dirty        bool // 结果之后改过清单/目录，下一次处理全部
-	note         string
-	events       chan convertEvent
-	batchIndices []int
-	batchTotal   int
-	batchDone    int
-	currentName  string
-	settingEdit  bool
-	btnHover     bool
-	highContrast bool
+	rows          []fileRow
+	converting    bool
+	hasResults    bool
+	dirty         bool // 清单已改或当前目录与上批不同，下一次处理全部
+	listChanged   bool
+	lastOutputDir string
+	note          string
+	events        chan convertEvent
+	batchIndices  []int
+	batchTotal    int
+	batchDone     int
+	currentName   string
+	settingEdit   bool
+	btnHover      bool
+	highContrast  bool
 
 	scale        float64
 	minW, minH   int
@@ -445,7 +447,7 @@ func runApp(paths []string, outputDir string) int {
 	hwnd, _, _ := procCreateWindowExW.Call(
 		wsExAcceptFiles,
 		uintptr(unsafe.Pointer(utf16Ptr("Html2XlsMainWindow"))),
-		uintptr(unsafe.Pointer(utf16Ptr("html转xls工具 v1.3.1"))),
+		uintptr(unsafe.Pointer(utf16Ptr("html转xls工具 v1.3.2"))),
 		wsOverlappedWindow,
 		uintptr(x), uintptr(y), uintptr(winW), uintptr(winH),
 		0, 0, instance, 0,
@@ -955,9 +957,8 @@ func (a *guiApp) rebuildList(sel int) {
 }
 
 func (a *guiApp) markDirty() {
-	if a.hasResults {
-		a.dirty = true
-	}
+	a.note = ""
+	a.dirty = a.hasResults && (a.listChanged || a.outputDir() != a.lastOutputDir)
 }
 
 func (a *guiApp) addPaths(paths []string) {
@@ -986,6 +987,7 @@ func (a *guiApp) addPaths(paths []string) {
 		added++
 	}
 	if added > 0 {
+		a.listChanged = true
 		a.markDirty()
 	}
 	sel := a.selectedIndex()
@@ -1022,6 +1024,7 @@ func (a *guiApp) removeSelected() {
 		return
 	}
 	a.rows = append(a.rows[:idx], a.rows[idx+1:]...)
+	a.listChanged = true
 	a.markDirty()
 	sel := idx
 	if sel >= len(a.rows) {
@@ -1039,6 +1042,7 @@ func (a *guiApp) clearFiles() {
 	a.rows = nil
 	a.hasResults = false
 	a.dirty = false
+	a.listChanged = false
 	a.rebuildList(-1)
 	a.note = "列表已清空"
 	a.refreshAll()
@@ -1118,11 +1122,10 @@ func (a *guiApp) refreshSummary() {
 	color := uintptr(colText)
 	switch {
 	case a.converting:
-		cur := a.batchDone + 1
-		if cur > a.batchTotal {
-			cur = a.batchTotal
+		text = fmt.Sprintf("正在转换 %d/%d", min(a.batchDone+1, a.batchTotal), a.batchTotal)
+		if a.currentName != "" {
+			text += " · " + a.currentName
 		}
-		text = fmt.Sprintf("正在转换 %d/%d · %s", cur, a.batchTotal, a.currentName)
 		color = colBlue
 		sub = fmt.Sprintf("已处理 %d 个", a.batchDone)
 	case len(a.rows) == 0:
@@ -1169,10 +1172,16 @@ func (a *guiApp) refreshSummary() {
 			sub = "选中一行可查看原因和实际位置"
 		}
 	}
-	// 临时提示不盖住处理范围：改过清单/目录后次行只说下一次处理全部，
-	// 不显示旧路径等过期说明
-	if a.note != "" && !(a.dirty && a.hasResults && !a.converting) {
-		sub = a.note
+	if !a.hasResults && !a.converting && a.outputDir() != "" {
+		sub = "保存到所选目录，同名加 -1"
+	}
+	// 清单或路径改变时旧提示由 markDirty 清掉。新发生的跳过或定位失败仍应可见。
+	if a.note != "" {
+		if a.dirty && a.hasResults && !a.converting {
+			sub += " · " + a.note
+		} else {
+			sub = a.note
+		}
 	}
 	a.summaryColor = color
 	procSetWindowTextW.Call(a.summary, uintptr(unsafe.Pointer(utf16Ptr(text))))
@@ -1281,9 +1290,11 @@ func (a *guiApp) openSelectedFolder() {
 	}
 	abs, err := filepath.Abs(a.rows[sel].output)
 	if err != nil {
-		abs = a.rows[sel].output
+		a.note = "无法确定生成文件的实际位置，请检查输出目录"
+		a.refreshSummary()
+		return
 	}
-	if _, err := os.Stat(abs); err != nil {
+	if info, err := os.Stat(abs); err != nil || !info.Mode().IsRegular() {
 		a.note = "生成文件已不在原位置：" + abs
 		a.refreshSummary()
 		return
@@ -1364,6 +1375,7 @@ func (a *guiApp) startConvert() {
 		a.updateRow(idx)
 	}
 	a.converting = true
+	a.lastOutputDir = outputDir
 	a.batchIndices = indices
 	a.batchTotal = len(indices)
 	a.batchDone = 0
@@ -1421,6 +1433,7 @@ func (a *guiApp) applyEvent(ev convertEvent) {
 		procKillTimer.Call(a.hwnd, idTimer)
 		a.hasResults = true
 		a.dirty = false
+		a.listChanged = false
 		a.currentName = ""
 		// 清除过期临时提示：结束后不再说「转换中」
 		if strings.HasPrefix(a.note, "转换中") {
@@ -1454,6 +1467,7 @@ func (a *guiApp) applyEvent(ev convertEvent) {
 		a.currentName = filepath.Base(r.source)
 	} else {
 		a.batchDone++
+		a.currentName = ""
 		if ev.errText != "" {
 			r.state = rowFailed
 			r.errText = ev.errText

@@ -104,9 +104,12 @@ func convertFile(path, outputDir string) (ConvertResult, error) {
 	workbook := buildWorkbook(sheets, &warnings)
 	xlsData := writeCFB(workbook)
 
-	output := uniqueOutputPath(path, outputDir)
-	if err := os.WriteFile(output, xlsData, 0644); err != nil {
-		return ConvertResult{}, fmt.Errorf("未确认保存成功，请检查输出目录（是否只读、空间是否足够），不要转发同名残件")
+	output, err := uniqueOutputPath(path, outputDir)
+	if err == nil {
+		err = os.WriteFile(output, xlsData, 0644)
+	}
+	if err != nil {
+		return ConvertResult{}, fmt.Errorf("未确认保存成功，不要转发同名残件，请检查输出目录、文件名长度及剩余空间")
 	}
 	res := ConvertResult{
 		Source:   path,
@@ -114,15 +117,18 @@ func convertFile(path, outputDir string) (ConvertResult, error) {
 		Sheets:   len(sheets),
 		Warnings: warnings,
 	}
+	// 按源表统计，拆表时重复写入的表头不算新增行。
+	for _, t := range tables {
+		res.Rows += t.RowCount
+	}
 	for _, sl := range sheets {
-		res.Rows += sl.table.RowCount
 		res.Images += len(sl.images)
 	}
 	return res, nil
 }
 
 // uniqueOutputPath 同名 .xls；outputDir 为空用源文件目录。已存在则加 -1、-2，不覆盖旧文件
-func uniqueOutputPath(source, outputDir string) string {
+func uniqueOutputPath(source, outputDir string) (string, error) {
 	dir := outputDir
 	if dir == "" {
 		dir = filepath.Dir(source)
@@ -130,8 +136,11 @@ func uniqueOutputPath(source, outputDir string) string {
 	base := strings.TrimSuffix(filepath.Base(source), filepath.Ext(source))
 	candidate := filepath.Join(dir, base+".xls")
 	for i := 1; ; i++ {
-		if _, err := os.Stat(candidate); os.IsNotExist(err) {
-			return candidate
+		if _, err := os.Lstat(candidate); os.IsNotExist(err) {
+			return candidate, nil
+		} else if err != nil {
+			// 名称超长或没有目录访问权限时继续顺延只会无限重试。
+			return "", err
 		}
 		candidate = filepath.Join(dir, fmt.Sprintf("%s-%d.xls", base, i))
 	}

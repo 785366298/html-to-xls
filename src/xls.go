@@ -266,20 +266,24 @@ func offsetInCells(sizes []float64, start int, px float64, units int, toPx func(
 
 // ---------- 工作表名 ----------
 
+// BIFF8 的字符数以 UTF-16 代码单元为单位，截断时保持代理对完整。
+func limitUTF16(s string, limit int) string {
+	for i, r := range s {
+		limit -= utf16.RuneLen(r)
+		if limit < 0 {
+			return s[:i]
+		}
+	}
+	return s
+}
+
 func sanitizeSheetName(name string, fallback string) string {
 	replacer := strings.NewReplacer("[", "(", "]", ")", ":", "：", "*", " ", "?", " ", "/", " ", "\\", " ")
 	name = strings.TrimSpace(replacer.Replace(name))
-	name = strings.Trim(name, "'")
+	name = strings.TrimSpace(strings.Trim(name, "'"))
+	name = strings.TrimRight(strings.TrimSpace(limitUTF16(name, 31)), "'")
 	if name == "" {
-		name = fallback
-	}
-	runes := []rune(name)
-	if len(runes) > 31 {
-		runes = runes[:31]
-		name = strings.TrimSpace(string(runes))
-	}
-	if name == "" {
-		name = fallback
+		return fallback
 	}
 	return name
 }
@@ -303,24 +307,17 @@ func prepareSheets(tables []*Table, warnings *[]string) []*sheetLayout {
 			base := sanitizeSheetName(chunk.Name, fmt.Sprintf("表格%d", ti+1))
 			if ci > 0 {
 				suffix := fmt.Sprintf("-%d", ci+1)
-				runes := []rune(base)
-				if len(runes)+len(suffix) > 31 {
-					runes = runes[:31-len(suffix)]
-				}
-				base = string(runes) + suffix
+				base = limitUTF16(base, 31-len(suffix)) + suffix
 			}
 			name := base
-			if n, dup := usedNames[strings.ToLower(name)]; dup {
-				usedNames[strings.ToLower(name)] = n + 1
+			key := strings.ToLower(base)
+			// 顺延得到的名字也要占位，避免再遇到原名为“表-2”的工作表。
+			for n := usedNames[key]; usedNames[strings.ToLower(name)] != 0; n++ {
 				suffix := fmt.Sprintf("-%d", n+1)
-				runes := []rune(base)
-				if len(runes)+len(suffix) > 31 {
-					runes = runes[:31-len(suffix)]
-				}
-				name = string(runes) + suffix
-			} else {
-				usedNames[strings.ToLower(name)] = 1
+				name = limitUTF16(base, 31-len(suffix)) + suffix
+				usedNames[key] = n + 1
 			}
+			usedNames[strings.ToLower(name)] = 1
 			sl.name = name
 			sheets = append(sheets, sl)
 		}
@@ -562,8 +559,8 @@ func buildWorkbook(sheets []*sheetLayout, warnings *[]string) []byte {
 			}
 			totalLabels++
 			text := pc.Cell.Text
-			if len([]rune(text)) > maxCellChars {
-				text = string([]rune(text)[:maxCellChars])
+			if clipped := limitUTF16(text, maxCellChars); len(clipped) < len(text) {
+				text = clipped
 				pc.Cell.Text = text
 				truncated++
 			}
@@ -580,7 +577,7 @@ func buildWorkbook(sheets []*sheetLayout, warnings *[]string) []byte {
 	// 先生成各表数据（不含 BOUNDSHEET 偏移），再拼全局区
 	sheetData := make([][]byte, len(sheets))
 	for i, sl := range sheets {
-		sheetData[i] = buildSheet(sl, sstIndex)
+		sheetData[i] = buildSheet(sl, sstIndex, i == 0)
 	}
 
 	globals := buildGlobals(sheets, blips, drawings, sstStrings, totalLabels, nil)
@@ -798,20 +795,15 @@ func boundSheetRecord(offset int, name string) []byte {
 	binary.LittleEndian.PutUint32(tmp[:], uint32(offset))
 	b.Write(tmp[:])
 	b.Write(u16s(0)) // 可见 + 工作表
-	runes := []rune(name)
-	ascii := true
-	for _, r := range runes {
-		if r > 127 {
-			ascii = false
-		}
-	}
-	b.WriteByte(byte(len(runes)))
-	if ascii {
+	if strings.IndexFunc(name, func(r rune) bool { return r > 127 }) < 0 {
+		b.WriteByte(byte(len(name)))
 		b.WriteByte(0)
 		b.WriteString(name)
 	} else {
+		data := utf16Bytes(name)
+		b.WriteByte(byte(len(data) / 2))
 		b.WriteByte(1)
-		b.Write(utf16Bytes(name))
+		b.Write(data)
 	}
 	return b.Bytes()
 }
@@ -901,7 +893,7 @@ func writeSST(w *biffWriter, stringsList []string, total int) {
 
 // ---------- 单张工作表 ----------
 
-func buildSheet(sl *sheetLayout, sstIndex map[string]int) []byte {
+func buildSheet(sl *sheetLayout, sstIndex map[string]int, selected bool) []byte {
 	w := &biffWriter{}
 	t := sl.table
 	// BOF worksheet
@@ -1081,7 +1073,10 @@ func buildSheet(sl *sheetLayout, sstIndex map[string]int) []byte {
 
 	// WINDOW2 + 冻结表头
 	win2 := make([]byte, 18)
-	opts := uint16(0x06B6)
+	opts := uint16(0x00B6)
+	if selected {
+		opts |= 0x0600 // 仅首表选中、活动，与 WINDOW1 一致
+	}
 	if t.HeaderRows > 0 {
 		opts |= 0x0008 // fFrozen
 	}
