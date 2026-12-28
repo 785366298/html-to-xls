@@ -1,4 +1,4 @@
-# html转xls工具 v1.3
+# html转xls工具 v1.3.1
 
 把 HTML 文件里的表格转成真正的 Excel `.xls` 文件（BIFF8 格式，不是把 html 改后缀），
 Excel / WPS 打开不会弹格式警告。二维码等图片会嵌进表格。

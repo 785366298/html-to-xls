@@ -12,7 +12,7 @@ import (
 	"unsafe"
 )
 
-// Windows 主窗口 v1.3：拖放区 + 状态列表 + 保存到一行 + 蓝色主按钮。
+// Windows 主窗口 v1.3.1：拖放区 + 状态列表 + 保存到一行 + 蓝色主按钮。
 // 逐行保留源/状态/实际输出/原因；成功不弹窗，结果留在窗口里。
 
 var (
@@ -445,7 +445,7 @@ func runApp(paths []string, outputDir string) int {
 	hwnd, _, _ := procCreateWindowExW.Call(
 		wsExAcceptFiles,
 		uintptr(unsafe.Pointer(utf16Ptr("Html2XlsMainWindow"))),
-		uintptr(unsafe.Pointer(utf16Ptr("html转xls工具 v1.3"))),
+		uintptr(unsafe.Pointer(utf16Ptr("html转xls工具 v1.3.1"))),
 		wsOverlappedWindow,
 		uintptr(x), uintptr(y), uintptr(winW), uintptr(winH),
 		0, 0, instance, 0,
@@ -1169,7 +1169,9 @@ func (a *guiApp) refreshSummary() {
 			sub = "选中一行可查看原因和实际位置"
 		}
 	}
-	if a.note != "" {
+	// 临时提示不盖住处理范围：改过清单/目录后次行只说下一次处理全部，
+	// 不显示旧路径等过期说明
+	if a.note != "" && !(a.dirty && a.hasResults && !a.converting) {
 		sub = a.note
 	}
 	a.summaryColor = color
@@ -1203,7 +1205,11 @@ func (a *guiApp) refreshDetail() {
 			text = strings.Join(r.warnings, "；") + " → " + filepath.Base(r.output)
 			color = colBrown
 		case rowFailed:
-			text = r.errText + "，未生成文件"
+			// 保存失败可能留残件，不承诺「未生成文件」
+			text = r.errText
+			if strings.Contains(text, "未确认保存成功") && !strings.Contains(text, "残件") {
+				text += "，不要转发同名残件"
+			}
 			color = colRed
 		default:
 			text = "来源：" + r.source
@@ -1252,7 +1258,10 @@ func (a *guiApp) showRowDetail() {
 			b.WriteString("\n注意：" + w)
 		}
 	case rowFailed:
-		b.WriteString("\n失败原因：" + r.errText + "\n未生成文件。")
+		b.WriteString("\n失败原因：" + r.errText)
+		if strings.Contains(r.errText, "未确认保存成功") && !strings.Contains(r.errText, "残件") {
+			b.WriteString("\n不要转发同名残件。")
+		}
 	case rowConverting:
 		b.WriteString("\n正在转换…")
 	default:
@@ -1413,6 +1422,10 @@ func (a *guiApp) applyEvent(ev convertEvent) {
 		a.hasResults = true
 		a.dirty = false
 		a.currentName = ""
+		// 清除过期临时提示：结束后不再说「转换中」
+		if strings.HasPrefix(a.note, "转换中") {
+			a.note = "刚才新拖入的文件未添加，请重新拖入"
+		}
 		// 自动选中：首个失败，其次首个需检查，否则首个已完成
 		sel := -1
 		for _, want := range []rowState{rowFailed, rowCheck, rowDone} {

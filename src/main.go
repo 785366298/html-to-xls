@@ -106,7 +106,7 @@ func convertFile(path, outputDir string) (ConvertResult, error) {
 
 	output := uniqueOutputPath(path, outputDir)
 	if err := os.WriteFile(output, xlsData, 0644); err != nil {
-		return ConvertResult{}, fmt.Errorf("未确认保存成功，请检查输出目录（是否只读、空间是否足够）")
+		return ConvertResult{}, fmt.Errorf("未确认保存成功，请检查输出目录（是否只读、空间是否足够），不要转发同名残件")
 	}
 	res := ConvertResult{
 		Source:   path,
@@ -185,7 +185,8 @@ func resultMessage(results []ConvertResult, failures []string) string {
 		}
 	}
 	if len(failures) > 0 {
-		b.WriteString("\n\n失败的（未生成文件）：")
+		// 保存失败可能留残件，不承诺未生成文件
+		b.WriteString("\n\n失败的：")
 		for _, f := range failures {
 			b.WriteString("\n" + f)
 		}
