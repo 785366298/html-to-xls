@@ -144,3 +144,133 @@ func TestOutputDir(t *testing.T) {
 func writeTestFile(path, content string) error {
 	return os.WriteFile(path, []byte(content), 0644)
 }
+
+// v1.3 H01：脚本含 a < b 时后续表格不丢，顺序正确，无伪警告
+func TestScriptLessThanKeepsTables(t *testing.T) {
+	h := "<script>if (a < b) foo()</script><table><tr><td>一</td></tr></table>" +
+		"<STYLE>.x > .y { color: red }</STYLE><table><tr><td>二</td></tr></table>"
+	tables, warnings, err := parseHTMLTables([]byte(h), ".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(warnings) != 0 {
+		t.Fatalf("不该有警告: %v", warnings)
+	}
+	if len(tables) != 2 || tables[0].Cells[0].Cell.Text != "一" || tables[1].Cells[0].Cell.Text != "二" {
+		t.Fatalf("两张表顺序不对: %+v", tables)
+	}
+}
+
+// v1.3 H02：隐藏内容跳过并告知，非空值只剩 A
+func TestHiddenContentSkipped(t *testing.T) {
+	h := "<table><colgroup><col><col style='display:none'></colgroup>" +
+		"<tr><td>A</td><td>B</td></tr><tr hidden><td>C</td></tr>" +
+		"<tr style='visibility:hidden'><td>D</td></tr><tr><td hidden>E</td></tr></table>"
+	tables, warnings, err := parseHTMLTables([]byte(h), ".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var texts []string
+	for _, pc := range tables[0].Cells {
+		if pc.Cell.Text != "" {
+			texts = append(texts, pc.Cell.Text)
+		}
+	}
+	if len(texts) != 1 || texts[0] != "A" {
+		t.Fatalf("非空值应只剩 A，实际 %q", texts)
+	}
+	found := false
+	for _, w := range warnings {
+		if strings.Contains(w, "隐藏") {
+			found = true
+		}
+		if strings.ContainsAny(w, "BCDE") {
+			t.Fatalf("警告不该回显隐藏内容: %q", w)
+		}
+	}
+	if !found {
+		t.Fatalf("应有隐藏跳过提醒: %v", warnings)
+	}
+	// 隐藏区图片不读取：不存在的本地图在隐藏格里不应产生图片警告
+	h2 := "<table><tr><td>甲</td><td hidden><img src='不存在.png'></td></tr></table>"
+	_, warnings, err = parseHTMLTables([]byte(h2), ".")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, w := range warnings {
+		if strings.Contains(w, "图片") {
+			t.Fatalf("隐藏区图片不该被读取: %v", warnings)
+		}
+	}
+	// 合并跨隐藏列：明确拒绝
+	h3 := "<table><colgroup><col><col hidden></colgroup><tr><td colspan='2'>跨</td></tr></table>"
+	if _, _, err := parseHTMLTables([]byte(h3), "."); err == nil {
+		t.Fatal("合并跨隐藏列应该拒绝转换")
+	}
+}
+
+// v1.3 H03：编码不确定标需检查，声明冲突明确失败，正常 UTF-8 零提示
+func TestEncodingUncertainNotice(t *testing.T) {
+	dir := t.TempDir()
+	// 正常 UTF-8：无警告
+	src := dir + "/ok.html"
+	if err := writeTestFile(src, "<meta charset=utf-8><table><tr><td>中文</td></tr></table>"); err != nil {
+		t.Fatal(err)
+	}
+	res, err := convertFile(src, "")
+	if err != nil || len(res.Warnings) != 0 {
+		t.Fatalf("正常 UTF-8 不该有警告: %v %v", err, res.Warnings)
+	}
+	// 注释里的假 meta 不算，真实 meta 生效
+	src2 := dir + "/comment.html"
+	if err := writeTestFile(src2, "<!-- charset=gbk --><meta charset=utf-8><table><tr><td>中文</td></tr></table>"); err != nil {
+		t.Fatal(err)
+	}
+	tables, _, err := parseHTMLTables([]byte("<!-- charset=gbk --><meta charset=utf-8><table><tr><td>中文</td></tr></table>"), ".")
+	if err != nil || tables[0].Cells[0].Cell.Text != "中文" {
+		t.Fatalf("注释假 meta 干扰: %v %+v", err, tables)
+	}
+	res, err = convertFile(src2, "")
+	if err != nil || len(res.Warnings) != 0 {
+		t.Fatalf("注释样本不该有警告: %v %v", err, res.Warnings)
+	}
+	// 无声明旧编码：生成但标需检查请核对中文
+	src3 := dir + "/gbk.html"
+	data := []byte("<table><tr><td>\xd6\xd0\xce\xc4</td></tr></table>")
+	if err := os.WriteFile(src3, data, 0644); err != nil {
+		t.Fatal(err)
+	}
+	res, err = convertFile(src3, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.NeedsCheck() || !strings.Contains(strings.Join(res.Warnings, " "), "核对中文") {
+		t.Fatalf("无声明旧编码应标需检查: %v", res.Warnings)
+	}
+	// 声明与字节冲突：明确失败
+	src4 := dir + "/wrong.html"
+	bad := append([]byte("<meta charset=utf-8><table><tr><td>"), 0xC1, 0x63, 0xC5, 0xE9)
+	bad = append(bad, []byte("</td></tr></table>")...)
+	if err := os.WriteFile(src4, bad, 0644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := convertFile(src4, ""); err == nil {
+		t.Fatal("声明 UTF-8 但字节无效应该明确失败")
+	}
+}
+
+// v1.3 H06/M04：汇总互斥计数，第 21 个警告不消失，裁剪归需检查
+func TestResultMessageCounts(t *testing.T) {
+	results := make([]ConvertResult, 21)
+	for i := range results {
+		results[i].Source = "s.html"
+	}
+	results[20].Warnings = []string{"末列已截断"}
+	msg := resultMessage(results, []string{"bad.html：没有表格"})
+	if !strings.Contains(msg, "已完成 20 个，需检查 1 个，失败 1 个") {
+		t.Fatalf("互斥计数不对: %s", msg)
+	}
+	if !strings.Contains(msg, "末列已截断") || strings.Contains(msg, "全部转换完成") {
+		t.Fatalf("警告应可见且不说全部完成: %s", msg)
+	}
+}

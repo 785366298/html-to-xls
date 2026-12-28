@@ -92,9 +92,13 @@ func convertFile(path, outputDir string) (ConvertResult, error) {
 	if err != nil {
 		return ConvertResult{}, fmt.Errorf("文件读不了")
 	}
-	tables, warnings, err := parseHTMLTables(data, filepath.Dir(path))
+	tables, warnings, encNote, err := parseHTMLTablesInfo(data, filepath.Dir(path))
 	if err != nil {
 		return ConvertResult{}, err
+	}
+	if encNote != "" {
+		// 编码只是推断/晚声明：文件级标「需检查」，与解码损坏分开
+		warnings = append([]string{encNote}, warnings...)
 	}
 	sheets := prepareSheets(tables, &warnings)
 	workbook := buildWorkbook(sheets, &warnings)
@@ -102,7 +106,7 @@ func convertFile(path, outputDir string) (ConvertResult, error) {
 
 	output := uniqueOutputPath(path, outputDir)
 	if err := os.WriteFile(output, xlsData, 0644); err != nil {
-		return ConvertResult{}, fmt.Errorf("保存失败，看看输出文件夹是不是只读")
+		return ConvertResult{}, fmt.Errorf("未确认保存成功，请检查输出目录（是否只读、空间是否足够）")
 	}
 	res := ConvertResult{
 		Source:   path,
@@ -133,33 +137,55 @@ func uniqueOutputPath(source, outputDir string) string {
 	}
 }
 
+// NeedsCheck 结果是否需要用户核对（有任何警告：隐藏跳过、编码推断、
+// 裁剪、图片没嵌入等）。需检查不计入完整成功（M04）。
+func (r ConvertResult) NeedsCheck() bool { return len(r.Warnings) > 0 }
+
+// resultMessage 汇总文案：完成/需检查/失败互斥计数；需检查和失败的
+// 明细永远全列（H06：第 21 个之后的警告不消失），只有无警告的
+// 已完成明细最多列 20 个。混批不说「全部转换完成」。
 func resultMessage(results []ConvertResult, failures []string) string {
+	var done, check []ConvertResult
+	for _, r := range results {
+		if r.NeedsCheck() {
+			check = append(check, r)
+		} else {
+			done = append(done, r)
+		}
+	}
 	var b strings.Builder
-	if len(results) > 0 {
-		b.WriteString(fmt.Sprintf("转换完成，共 %d 个文件：\n", len(results)))
-		shown := results
+	b.WriteString(fmt.Sprintf("已完成 %d 个，需检查 %d 个，失败 %d 个。", len(done), len(check), len(failures)))
+	writeOne := func(r ConvertResult) {
+		b.WriteString(fmt.Sprintf("\n%s\n  → %s（%d 张表，%d 行", filepath.Base(r.Source), r.Output, r.Sheets, r.Rows))
+		if r.Images > 0 {
+			b.WriteString(fmt.Sprintf("，嵌入图片 %d 张", r.Images))
+		}
+		b.WriteString("）")
+		for _, warn := range r.Warnings {
+			b.WriteString("\n  注意：" + warn)
+		}
+	}
+	if len(check) > 0 {
+		b.WriteString("\n\n需检查的（已生成，请核对后再用）：")
+		for _, r := range check {
+			writeOne(r)
+		}
+	}
+	if len(done) > 0 {
+		b.WriteString("\n\n已完成的：")
+		shown := done
 		if len(shown) > 20 {
 			shown = shown[:20]
 		}
 		for _, r := range shown {
-			b.WriteString(fmt.Sprintf("\n%s\n  → %s（%d 张表，%d 行", filepath.Base(r.Source), r.Output, r.Sheets, r.Rows))
-			if r.Images > 0 {
-				b.WriteString(fmt.Sprintf("，嵌入图片 %d 张", r.Images))
-			}
-			b.WriteString("）")
-			for _, warn := range r.Warnings {
-				b.WriteString("\n  注意：" + warn)
-			}
+			writeOne(r)
 		}
-		if len(results) > len(shown) {
-			b.WriteString(fmt.Sprintf("\n…等共 %d 个文件，全部转换完成", len(results)))
+		if len(done) > len(shown) {
+			b.WriteString(fmt.Sprintf("\n…其余 %d 个已完成文件未逐个列出（无警告）", len(done)-len(shown)))
 		}
 	}
 	if len(failures) > 0 {
-		if b.Len() > 0 {
-			b.WriteString("\n\n")
-		}
-		b.WriteString("没转成的：")
+		b.WriteString("\n\n失败的（未生成文件）：")
 		for _, f := range failures {
 			b.WriteString("\n" + f)
 		}
